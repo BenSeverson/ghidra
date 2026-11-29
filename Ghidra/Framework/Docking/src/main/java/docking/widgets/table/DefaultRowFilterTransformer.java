@@ -17,6 +17,7 @@ package docking.widgets.table;
 
 import java.util.*;
 
+import javax.swing.table.TableColumn;
 import javax.swing.table.TableColumnModel;
 
 import ghidra.util.table.column.GColumnRenderer;
@@ -37,14 +38,31 @@ public class DefaultRowFilterTransformer<ROW_OBJECT> implements RowFilterTransfo
 	@Override
 	public List<String> transform(ROW_OBJECT rowObject) {
 		columnData.clear();
+		if (columnModel instanceof GTableColumnModel gColumnModel) {
+			// Only visit the visible columns.  Checking the visibility of each model column is
+			// slow (it is a linear search) for tables with many hidden columns, and this method
+			// is called for every row each time the table is filtered.
+			for (int i = 0;; i++) {
+				TableColumn column = gColumnModel.getColumn(i);
+				if (column == null) {
+					break; // past the end (the columns may change while we are filtering)
+				}
+				addValue(getVisibleColumnStringValue(rowObject, column.getModelIndex()));
+			}
+			return columnData;
+		}
+
 		int columnCount = model.getColumnCount();
 		for (int col = 0; col < columnCount; col++) {
-			String value = getStringValue(rowObject, col);
-			if (value != null) {
-				columnData.add(value);
-			}
+			addValue(getStringValue(rowObject, col));
 		}
 		return columnData;
+	}
+
+	private void addValue(String value) {
+		if (value != null) {
+			columnData.add(value);
+		}
 	}
 
 	protected String getStringValue(ROW_OBJECT rowObject, int column) {
@@ -54,7 +72,10 @@ public class DefaultRowFilterTransformer<ROW_OBJECT> implements RowFilterTransfo
 				return null;
 			}
 		}
+		return getVisibleColumnStringValue(rowObject, column);
+	}
 
+	private String getVisibleColumnStringValue(ROW_OBJECT rowObject, int column) {
 		if (columnUsesConstraintFilteringOnly(column)) {
 			// This allows columns to be ignored for default text filtering while still being
 			// filterable through the column constraints API
