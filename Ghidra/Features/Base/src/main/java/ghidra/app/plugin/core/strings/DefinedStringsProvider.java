@@ -156,6 +156,8 @@ public class DefinedStringsProvider extends ComponentProviderAdapter {
 		table.installNavigation(tool);
 
 		filterPanel = new GhidraTableFilterPanel<>(table, stringModel);
+		filterPanel.setFilterRowTransformer(
+			new DefinedStringsRowFilterTransformer(stringModel, table.getColumnModel()));
 		JPanel panel = new JPanel(new BorderLayout());
 		panel.add(threadedTablePanel, BorderLayout.CENTER);
 		panel.add(filterPanel, BorderLayout.SOUTH);

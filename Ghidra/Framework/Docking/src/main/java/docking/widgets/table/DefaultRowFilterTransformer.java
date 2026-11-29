@@ -61,6 +61,19 @@ public class DefaultRowFilterTransformer<ROW_OBJECT> implements RowFilterTransfo
 			return null;
 		}
 
+		return getColumnFilterString(rowObject, column);
+	}
+
+	/**
+	 * Returns the text used to filter the given visible column for the given row.  Subclasses
+	 * can override this to supply the text more efficiently (for example, from a cache) than the
+	 * default, which retrieves the column value from the model and converts it to a string.
+	 *
+	 * @param rowObject the row object
+	 * @param column the model column index
+	 * @return the filter string; null if the column has no value
+	 */
+	protected String getColumnFilterString(ROW_OBJECT rowObject, int column) {
 		return TableUtils.getTableCellStringValue(model, rowObject, column);
 	}
 

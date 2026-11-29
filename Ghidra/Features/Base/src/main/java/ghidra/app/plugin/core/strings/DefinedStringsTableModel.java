@@ -17,6 +17,7 @@ package ghidra.app.plugin.core.strings;
 
 import java.lang.Character.UnicodeScript;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import docking.widgets.table.DynamicTableColumn;
@@ -30,6 +31,7 @@ import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.util.*;
+import ghidra.util.HTMLUtilities;
 import ghidra.util.StringUtilities;
 import ghidra.util.Swing;
 import ghidra.util.datastruct.Accumulator;
@@ -46,10 +48,17 @@ import ghidra.util.task.TaskMonitor;
  * <p>
  * This implementation keeps a local index of Address to row object (which are ProgramLocations)
  * so that DomainObjectChangedEvent events can be efficiently handled.
+ * <p>
+ * It also caches the decoded string values of each row (see {@link StringRowInfo}).  Decoding a
+ * string requires looking up its {@link Data} in the program database and reading its bytes,
+ * which is too slow to repeat for every column of every row each time the table is filtered.
+ * Cached values are tagged with the program's modification number, so any change to the program
+ * causes them to be recomputed the next time they are needed.
  */
 class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	private Map<Address, ProgramLocation> rowsIndexedByAddress = new HashMap<>();
+	private Map<ProgramLocation, StringRowInfo> rowInfoCache = new ConcurrentHashMap<>();
 
 	/**
 	 * Columns defined by this table (useful for enum.ordinal())
@@ -113,6 +122,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 	protected void doLoad(Accumulator<ProgramLocation> accumulator, TaskMonitor monitor)
 			throws CancelledException {
 		rowsIndexedByAddress.clear();
+		rowInfoCache.clear();
 
 		Program localProgram = getProgram();
 		if (localProgram == null) {
@@ -142,6 +152,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		if (pl != null) {
 			removeObject(pl);
 			rowsIndexedByAddress.remove(addr);
+			rowInfoCache.remove(pl);
 		}
 	}
 
@@ -169,8 +180,72 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 	}
 
 	public void reload(Program newProgram) {
+		rowInfoCache.clear();
 		setProgram(newProgram);
 		reload();
+	}
+
+	/**
+	 * Returns the decoded string information for the given row, using a cached copy if the
+	 * program has not changed since it was computed.
+	 * <p>
+	 * This may be called concurrently from the Swing thread and table worker threads.
+	 *
+	 * @param row the row object
+	 * @return the string information for the row
+	 */
+	StringRowInfo getRowInfo(ProgramLocation row) {
+		// read the mod number before computing, so that a change made while computing will
+		// cause the value to be recomputed next time
+		long modNumber = row.getProgram().getModificationNumber();
+		StringRowInfo info = rowInfoCache.get(row);
+		if (info == null || info.modNumber() != modNumber) {
+			info = StringRowInfo.create(row, modNumber);
+			rowInfoCache.put(row, info);
+		}
+		return info;
+	}
+
+	/**
+	 * Returns true if the text filter string of the given column comes from the cached
+	 * {@link StringRowInfo} (see {@link #getCachedFilterString(ProgramLocation, int)}).
+	 *
+	 * @param columnIndex the model column index
+	 * @return true if the column's filter string is cached
+	 */
+	boolean isFilterStringCached(int columnIndex) {
+		DynamicTableColumn<ProgramLocation, ?, ?> column = getColumn(columnIndex);
+		return column instanceof DataValueColumn || column instanceof StringRepColumn ||
+			column instanceof DataTypeColumn;
+	}
+
+	/**
+	 * Returns the text filter string for the given column of the given row from the cached
+	 * {@link StringRowInfo}.  Only valid for columns where {@link #isFilterStringCached(int)}
+	 * is true.
+	 *
+	 * @param row the row object
+	 * @param columnIndex the model column index
+	 * @return the filter string; null if the row has no value for the column
+	 */
+	String getCachedFilterString(ProgramLocation row, int columnIndex) {
+		DynamicTableColumn<ProgramLocation, ?, ?> column = getColumn(columnIndex);
+		StringRowInfo info = getRowInfo(row);
+		String s;
+		if (column instanceof DataValueColumn) {
+			s = info.value();
+		}
+		else if (column instanceof StringRepColumn) {
+			s = info.representation();
+		}
+		else if (column instanceof DataTypeColumn) {
+			s = info.dataTypeName();
+		}
+		else {
+			throw new IllegalArgumentException("Column filter string is not cached: " + column);
+		}
+		// match TableUtils.getTableCellStringValue(), which the default filtering uses
+		return HTMLUtilities.fromHTML(s);
 	}
 
 	@Override
@@ -260,7 +335,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	}
 
-	private static class StringRepColumn
+	private class StringRepColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, String> {
 
 		// also see StringRepCellEditor in ViewStringsProvider
@@ -273,12 +348,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		@Override
 		public String getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			if (StringDataInstance.isString(data)) {
-				StringDataInstance sdi = StringDataInstance.getStringDataInstance(data);
-				return sdi.getStringRepresentation();
-			}
-			return null;
+			return getRowInfo(rowObject).representation();
 		}
 
 		@Override
@@ -289,7 +359,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 	}
 
 	// data type to string column
-	private static class DataTypeColumn
+	private class DataTypeColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, String> {
 
 		@Override
@@ -300,13 +370,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		@Override
 		public String getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			if (data == null) {
-				return "";
-			}
-			return (data.getDataType() instanceof AbstractStringDataType)
-					? data.getDataType().getMnemonic(settings)
-					: data.getDataType().getName();
+			return getRowInfo(rowObject).dataTypeName();
 		}
 
 		@Override
@@ -317,7 +381,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	}
 
-	private static class IsAsciiColumn
+	private class IsAsciiColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, Boolean> {
 
 		@Override
@@ -329,8 +393,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		public Boolean getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
 
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			String s = StringDataInstance.getStringDataInstance(data).getStringValue();
+			String s = getRowInfo(rowObject).value();
 
 			return (s != null) &&
 				s.codePoints().allMatch(codePoint -> 0 <= codePoint && codePoint < 0x80);
@@ -344,7 +407,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	}
 
-	private static class HasEncodingErrorColumn
+	private class HasEncodingErrorColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, Boolean> {
 
 		@Override
@@ -356,8 +419,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		public Boolean getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
 
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			String s = StringDataInstance.getStringDataInstance(data).getStringValue();
+			String s = getRowInfo(rowObject).value();
 
 			return (s != null) && s.codePoints()
 					.anyMatch(codePoint -> codePoint == StringUtilities.UNICODE_REPLACEMENT);
@@ -420,7 +482,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	}
 
-	private static class UnicodeScriptColumn
+	private class UnicodeScriptColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, String> {
 
 		@Override
@@ -432,8 +494,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		public String getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
 
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			String s = StringDataInstance.getStringDataInstance(data).getStringValue();
+			String s = getRowInfo(rowObject).value();
 			s = Objects.requireNonNullElse(s, "");
 			StringInfo stringInfo = StringInfo.fromString(s);
 			Set<UnicodeScript> scripts = stringInfo.scripts();
@@ -452,7 +513,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 
 	}
 
-	private static class StringLengthColumn
+	private class StringLengthColumn
 			extends AbstractProgramLocationTableColumn<ProgramLocation, Integer> {
 
 		@Override
@@ -464,8 +525,7 @@ class DefinedStringsTableModel extends AddressBasedTableModel<ProgramLocation> {
 		public Integer getValue(ProgramLocation rowObject, Settings settings, Program program,
 				ServiceProvider serviceProvider) throws IllegalArgumentException {
 
-			Data data = DataUtilities.getDataAtLocation(rowObject);
-			String s = StringDataInstance.getStringDataInstance(data).getStringValue();
+			String s = getRowInfo(rowObject).value();
 
 			return s != null ? s.length() : 0;
 		}
