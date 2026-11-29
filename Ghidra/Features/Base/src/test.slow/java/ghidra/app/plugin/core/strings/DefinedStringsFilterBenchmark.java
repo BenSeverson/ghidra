@@ -15,13 +15,17 @@
  */
 package ghidra.app.plugin.core.strings;
 
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+
+import javax.swing.table.TableColumnModel;
 
 import org.junit.Test;
 
 import docking.widgets.filter.ContainsTextFilter;
 import docking.widgets.table.*;
+import ghidra.framework.plugintool.DummyPluginTool;
 import ghidra.program.database.ProgramBuilder;
 import ghidra.program.database.ProgramDB;
 import ghidra.program.model.address.Address;
@@ -29,22 +33,26 @@ import ghidra.program.model.data.StringDataType;
 import ghidra.program.model.listing.Listing;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.util.ProgramLocation;
-import ghidra.test.AbstractGhidraHeadlessIntegrationTest;
-import ghidra.util.datastruct.ListAccumulator;
+import ghidra.test.AbstractGhidraHeadedIntegrationTest;
+import ghidra.util.table.GhidraTable;
 import ghidra.util.task.TaskMonitor;
 
 /**
  * Manual benchmark (not a regular test) for text filtering of the Defined Strings table.
- * Run with -Dbench.n=500000 to control the number of strings.
+ * <p>
+ * System properties:
+ * <ul>
+ * <li>{@code bench.n}: number of strings (default 500000)</li>
+ * <li>{@code bench.transformer}: {@code provider} (default) to use the row filter transformer
+ * that the Defined Strings provider installs, or {@code default} to use the generic
+ * {@link DefaultRowFilterTransformer}</li>
+ * </ul>
  */
-public class DefinedStringsFilterBenchmark extends AbstractGhidraHeadlessIntegrationTest {
+public class DefinedStringsFilterBenchmark extends AbstractGhidraHeadedIntegrationTest {
 
 	private static final String[] WORDS = { "error", "warning", "file", "open", "close",
 		"read", "write", "socket", "connect", "user", "password", "config", "init", "free",
 		"alloc", "buffer", "overflow", "invalid", "parameter", "value", "string", "format" };
-
-	// the default visible columns of the table: Location, String Value, String Rep, Data Type
-	private static final int VISIBLE_COLUMN_COUNT = 4;
 
 	@Test
 	public void benchmarkFilter() throws Exception {
@@ -54,18 +62,32 @@ public class DefinedStringsFilterBenchmark extends AbstractGhidraHeadlessIntegra
 		ProgramDB program = buildProgram(n);
 		System.out.printf("BENCH built program with %d strings in %.1fs%n", n, secs(t0));
 
-		DefinedStringsTableModel model = new DefinedStringsTableModel(null);
-		model.setProgram(program);
-		ListAccumulator<ProgramLocation> acc = new ListAccumulator<>();
+		DummyPluginTool tool = runSwing(() -> new DummyPluginTool());
+		DefinedStringsTableModel model = runSwing(() -> new DefinedStringsTableModel(tool));
+		// a real table, so that hidden columns are skipped by filtering as in the tool
+		GhidraTable table = runSwing(() -> new GhidraTable(model));
+		// apply the default hidden column state, as happens when the table is shown in the tool
+		runSwing(() -> invokeInstanceMethod("setEventsEnabled", table.getColumnModel(),
+			new Class<?>[] { boolean.class }, new Object[] { true }));
 		t0 = System.nanoTime();
-		model.doLoad(acc, TaskMonitor.DUMMY);
-		List<ProgramLocation> rows = acc.asList();
+		runSwing(() -> model.reload(program));
+		waitForTableModel(model);
+		List<ProgramLocation> rows = new ArrayList<>(model.getUnfilteredData());
 		System.out.printf("BENCH loaded %d rows in %.2fs%n", rows.size(), secs(t0));
 
-		RowFilterTransformer<ProgramLocation> transformer = createTransformer(model);
+		RowFilterTransformer<ProgramLocation> transformer =
+			createTransformer(model, table.getColumnModel());
+		GTableColumnModel columnModel = (GTableColumnModel) table.getColumnModel();
+		for (int i = 0; i < model.getColumnCount(); i++) {
+			if (columnModel.isVisible(i)) {
+				System.out.println("BENCH visible column: " + model.getColumnName(i));
+			}
+		}
 
 		// simulate a user typing, then editing, a filter; each change is a full refilter
 		String[] filterTexts = { "pass", "password", "pa", "overflow", "zzz", "overflow" };
+
+		// 1) the raw cost of evaluating the filter on every row
 		for (String text : filterTexts) {
 			TableTextFilter<ProgramLocation> filter =
 				new TableTextFilter<>(new ContainsTextFilter(text, false, true), transformer);
@@ -76,8 +98,19 @@ public class DefinedStringsFilterBenchmark extends AbstractGhidraHeadlessIntegra
 					matches++;
 				}
 			}
-			System.out.printf("BENCH filter '%s': %d matches in %.2fs%n", text, matches,
+			System.out.printf("BENCH loop filter '%s': %d matches in %.2fs%n", text, matches,
 				secs(t0));
+		}
+
+		// 2) end to end, through the threaded table model, as when typing in the filter field
+		for (String text : filterTexts) {
+			TableTextFilter<ProgramLocation> filter =
+				new TableTextFilter<>(new ContainsTextFilter(text, false, true), transformer);
+			t0 = System.nanoTime();
+			runSwing(() -> model.setTableFilter(filter));
+			waitForTableModel(model);
+			System.out.printf("BENCH table filter '%s': %d rows in %.2fs%n", text,
+				model.getRowCount(), secs(t0));
 		}
 
 		System.gc();
@@ -85,20 +118,29 @@ public class DefinedStringsFilterBenchmark extends AbstractGhidraHeadlessIntegra
 		System.out.printf("BENCH heap used after filtering: %d MB%n",
 			(rt.totalMemory() - rt.freeMemory()) / (1024 * 1024));
 
-		model.dispose();
+		runSwing(() -> {
+			table.dispose();
+			model.dispose();
+			tool.close();
+		});
 		program.release(this);
 	}
 
+	@SuppressWarnings("unchecked")
 	private RowFilterTransformer<ProgramLocation> createTransformer(
-			DefinedStringsTableModel model) {
-		// no column model in a headless test, so restrict to the default visible columns
-		return new DefaultRowFilterTransformer<>(model, null) {
-			@Override
-			protected String getStringValue(ProgramLocation rowObject, int column) {
-				return column < VISIBLE_COLUMN_COUNT ? super.getStringValue(rowObject, column)
-						: null;
-			}
-		};
+			DefinedStringsTableModel model, TableColumnModel columnModel) throws Exception {
+		String type = System.getProperty("bench.transformer", "provider");
+		System.out.println("BENCH transformer: " + type);
+		if (type.equals("default")) {
+			return new DefaultRowFilterTransformer<>(model, columnModel);
+		}
+		// reflection, so that this benchmark also compiles against code without this class
+		Class<?> clazz = Class.forName(getClass().getPackageName() +
+			".DefinedStringsRowFilterTransformer");
+		Constructor<?> c =
+			clazz.getDeclaredConstructor(DefinedStringsTableModel.class, TableColumnModel.class);
+		c.setAccessible(true);
+		return (RowFilterTransformer<ProgramLocation>) c.newInstance(model, columnModel);
 	}
 
 	private ProgramDB buildProgram(int n) throws Exception {
